@@ -105,94 +105,98 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 
 func (c *VisionConn) Read(p []byte) (n int, err error) {
 	for {
-		n = 0
-		for len(c.remainingBuffers) > 0 {
-			newN, _ := c.remainingBuffers[0].Read(p[n:])
-			if c.remainingBuffers[0].IsEmpty() {
-				c.remainingBuffers[0].Release()
-				c.remainingBuffers = c.remainingBuffers[1:]
-			}
-			n += newN
-			if n == len(p) {
-				break
-			}
-		}
+		n = c.readRemaining(p)
 		if n > 0 {
 			return
 		}
 		if c.directRead {
 			return c.netConn.Read(p)
 		}
-		var bufferBytes []byte
-		var chunkBuffer *buf.Buffer
 		if len(p) > xrayChunkSize {
 			n, err = (&recordReader{c.Conn, c.input}).Read(p)
-			if err != nil {
+			if err != nil || !c.readsPadding() {
 				return
 			}
-			bufferBytes = p[:n]
+			err = c.readPadding(p[:n])
 		} else {
+			var chunkBuffer *buf.Buffer
 			chunkBuffer, err = c.reader.ReadChunk()
 			if err != nil {
 				return 0, err
 			}
-			bufferBytes = chunkBuffer.Bytes()
-		}
-		if c.withinPaddingBuffers || c.numberOfPacketToFilter > 0 {
-			buffers := c.unPadding(bufferBytes)
-			if chunkBuffer != nil {
-				chunkBuffer.Reset()
-			}
-			if c.remainingContent == 0 && c.remainingPadding == 0 {
-				if c.currentCommand == commandPaddingEnd {
-					c.withinPaddingBuffers = false
-					c.remainingContent = -1
-					c.remainingPadding = -1
-				} else if c.currentCommand == commandPaddingDirect {
-					c.withinPaddingBuffers = false
-					c.directRead = true
-
-					inputBuffer, err := io.ReadAll(c.input)
-					if err != nil {
-						return 0, err
-					}
-					buffers = append(buffers, buf.As(inputBuffer))
-
-					rawInputBuffer, err := io.ReadAll(c.rawInput)
-					if err != nil {
-						return 0, err
-					}
-
-					buffers = append(buffers, buf.As(rawInputBuffer))
-
-					c.logger.Trace("XtlsRead readV")
-				} else if c.currentCommand == commandPaddingContinue {
-					c.withinPaddingBuffers = true
-				} else {
-					return 0, E.New("unknown command ", c.currentCommand)
-				}
-			} else if c.remainingContent > 0 || c.remainingPadding > 0 {
-				c.withinPaddingBuffers = true
+			if c.readsPadding() {
+				err = c.readPadding(chunkBuffer.Bytes())
 			} else {
-				c.withinPaddingBuffers = false
-			}
-			if c.numberOfPacketToFilter > 0 {
-				c.filterTLS(buf.ToSliceMulti(buffers))
-			}
-			c.remainingBuffers = buffers
-			continue
-		} else {
-			if c.numberOfPacketToFilter > 0 {
-				c.filterTLS([][]byte{bufferBytes})
-			}
-			if chunkBuffer != nil {
 				c.remainingBuffers = append(c.remainingBuffers, buf.As(chunkBuffer.Bytes()))
-				chunkBuffer.Reset() // chunkBuffer should not be release and only reused after c.remainingBuffers be emptied, so must reset at here
-				continue
 			}
-			return
+			chunkBuffer.Reset() // not released: the reader uses it again once c.remainingBuffers is empty
+		}
+		if err != nil {
+			return 0, err
 		}
 	}
+}
+
+// readRemaining reads what is left of the records already taken from the connection.
+func (c *VisionConn) readRemaining(p []byte) (n int) {
+	for len(c.remainingBuffers) > 0 {
+		newN, _ := c.remainingBuffers[0].Read(p[n:])
+		if c.remainingBuffers[0].IsEmpty() {
+			c.remainingBuffers[0].Release()
+			c.remainingBuffers = c.remainingBuffers[1:]
+		}
+		n += newN
+		if n == len(p) {
+			break
+		}
+	}
+	return
+}
+
+func (c *VisionConn) readsPadding() bool {
+	return c.withinPaddingBuffers || c.numberOfPacketToFilter > 0
+}
+
+// readPadding takes the padding off data, what one read of the connection gave, and leaves the
+// content in c.remainingBuffers.
+func (c *VisionConn) readPadding(data []byte) error {
+	buffers := c.unPadding(data)
+	if c.remainingContent == 0 && c.remainingPadding == 0 {
+		switch c.currentCommand {
+		case commandPaddingContinue:
+			c.withinPaddingBuffers = true
+		case commandPaddingEnd:
+			c.withinPaddingBuffers = false
+			c.remainingContent = -1
+			c.remainingPadding = -1
+		case commandPaddingDirect:
+			c.withinPaddingBuffers = false
+			c.directRead = true
+
+			inputBuffer, err := io.ReadAll(c.input)
+			if err != nil {
+				return err
+			}
+			buffers = append(buffers, buf.As(inputBuffer))
+
+			rawInputBuffer, err := io.ReadAll(c.rawInput)
+			if err != nil {
+				return err
+			}
+			buffers = append(buffers, buf.As(rawInputBuffer))
+
+			c.logger.Trace("XtlsRead readV")
+		default:
+			return E.New("unknown command ", c.currentCommand)
+		}
+	} else {
+		c.withinPaddingBuffers = c.remainingContent > 0 || c.remainingPadding > 0
+	}
+	if c.numberOfPacketToFilter > 0 {
+		c.filterTLS(buf.ToSliceMulti(buffers))
+	}
+	c.remainingBuffers = buffers
+	return nil
 }
 
 func (c *VisionConn) Write(p []byte) (n int, err error) {

@@ -63,6 +63,7 @@ type VisionConn struct {
 	paddingHeaderLen       int
 	directRead             bool
 	remainingBuffers       []*buf.Buffer
+	readHolder             ReadHolder
 }
 
 func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger logger.Logger) (*VisionConn, error) {
@@ -100,6 +101,7 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 		withinPaddingBuffers:   true,
 		remainingContent:       -1,
 		remainingPadding:       -1,
+		readHolder:             holdReadWaiter(tlsConn),
 	}, nil
 }
 

@@ -16,8 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 const testUser = "8b6f0f5e-2c43-4a61-9d0e-1f6f2a7c9b11"
@@ -290,5 +293,124 @@ func TestVisionPaddingEndsWithoutRecords(t *testing.T) {
 	_, command = readBlocks(t, outer.writes[:2])
 	if command != commandPaddingEnd || !bytes.Equal(outer.writes[2], data) || len(direct.writes) > 0 {
 		t.Fatalf("TLS 1.2 inside: command %d, %d writes, %d of them direct", command, len(outer.writes), len(direct.writes))
+	}
+}
+
+// heldTLSConn is a TLS connection with a read waiter that can be held, as the engine has one:
+// without the hold a call takes all complete records, which here is what makes it fail behind
+// the switch.
+type heldTLSConn struct {
+	*tls.Conn
+	options N.ReadWaitOptions
+	held    bool
+	waits   int
+}
+
+func (c *heldTLSConn) SetReadHold(hold bool) { c.held = hold }
+
+func (c *heldTLSConn) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	c.options = options
+	return false
+}
+
+func (c *heldTLSConn) WaitReadBuffer() (*buf.Buffer, error) {
+	c.waits++
+	buffer := c.options.NewBuffer()
+	n, err := c.Conn.Read(buffer.FreeBytes())
+	if err != nil {
+		buffer.Release()
+		return nil, err
+	}
+	buffer.Truncate(n)
+	return buffer, nil
+}
+
+func (c *heldTLSConn) Upstream() any           { return c.Conn }
+func (c *heldTLSConn) ReaderReplaceable() bool { return true }
+
+// The copy loop reads a download through the read waiter, and the hold is on for as long as
+// blocks are padded and no longer.
+func TestVisionReadWaiterHold(t *testing.T) {
+	certificate := testCertificate(t)
+	client, err := NewClient(testUser, FlowVision, logger.NOP())
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := make([]byte, 100000)
+	rand.Read(body)
+	for _, test := range []struct {
+		name  string
+		first []byte
+		last  byte
+		held  bool
+	}{
+		{"direct", innerServerHello(), commandPaddingDirect, true},
+		{"padding end", innerServerHello(), commandPaddingEnd, false},
+		{"plain inside", []byte("HTTP/1.1 200 OK\r\n\r\n"), commandPaddingEnd, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clientConn, serverConn := testPair(t)
+			defer serverConn.Close()
+			outer := &heldTLSConn{Conn: tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true})}
+			vision, err := client.DialEarlyConn(outer, M.ParseSocksaddr("test:443"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !outer.held {
+				t.Fatal("no hold on a new connection")
+			}
+			go func() {
+				server, answer, err := acceptVision(serverConn, certificate)
+				if err == nil {
+					_, err = server.Write(append(answer, paddedBlock(test.first, commandPaddingContinue, 900)...))
+				}
+				if err == nil {
+					_, err = server.Write(paddedBlock(body[:5000], test.last, 77))
+				}
+				var rest net.Conn = server
+				if test.last == commandPaddingDirect {
+					rest = serverConn
+				}
+				for i := 5000; i < len(body) && err == nil; i += 5000 {
+					_, err = rest.Write(body[i : i+5000])
+				}
+				if err != nil {
+					t.Error(err)
+				}
+				rest.Close()
+			}()
+			clientConn.SetDeadline(time.Now().Add(10 * time.Second))
+			if _, err = vision.Write(innerClientHello); err != nil {
+				t.Fatal(err)
+			}
+			var got bytes.Buffer
+			if _, err = bufio.Copy(&got, vision); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Bytes(), append(bytes.Clone(test.first), body...)) {
+				t.Fatalf("other bytes, %d of %d", got.Len(), len(test.first)+len(body))
+			}
+			if outer.held != test.held || outer.waits == 0 {
+				t.Fatalf("held %v after %d waits", outer.held, outer.waits)
+			}
+		})
+	}
+}
+
+// A TLS connection without the hold keeps the way of before: no read waiter under Vision.
+func TestVisionNoReadWaiterWithoutHold(t *testing.T) {
+	client, err := NewClient(testUser, FlowVision, logger.NOP())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConn, serverConn := testPair(t)
+	defer clientConn.Close()
+	defer serverConn.Close()
+	vision, err := client.DialEarlyConn(tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true}), M.ParseSocksaddr("test:443"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, created := bufio.CreateReadWaiter(vision); created {
+		t.Fatal("a read waiter without a hold")
 	}
 }

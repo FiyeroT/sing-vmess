@@ -54,6 +54,7 @@ type VisionConn struct {
 	isPadding              bool
 	directWrite            atomic.Bool
 	writeUUID              bool
+	writeRecords           recordTracker
 	withinPaddingBuffers   bool
 	remainingContent       int
 	remainingPadding       int
@@ -215,6 +216,13 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 }
 
 func (c *VisionConn) writePadding(p []byte) error {
+	recordsEnd := c.writeRecords.next(p)
+	if c.isTLS && c.enableXTLS && !c.writeRecords.lost {
+		if recordsEnd == 0 {
+			return c.writeBlocks(reshapeBuffer(p), commandPaddingContinue, nil)
+		}
+		return c.writeBlocks(reshapeBuffer(p[:recordsEnd]), commandPaddingDirect, p[recordsEnd:])
+	}
 	var (
 		command byte
 		end     int // of the padded blocks

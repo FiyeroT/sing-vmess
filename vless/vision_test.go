@@ -10,7 +10,9 @@ import (
 	"crypto/x509/pkix"
 	"io"
 	"math/big"
+	mathRand "math/rand"
 	"net"
+	"sort"
 	"testing"
 	"time"
 
@@ -212,5 +214,81 @@ func TestVisionPaddedBlocksWrittenAlone(t *testing.T) {
 	}
 	if !bytes.Equal(append(padded, bytes.Join(direct.writes, nil)...), data) {
 		t.Fatal("other bytes")
+	}
+}
+
+// The padding ends behind an inner application data record that is not the client's Finished,
+// however the inner stream is cut into writes: what goes out raw begins with a record.
+func TestVisionPaddingEndsAtRecordEnd(t *testing.T) {
+	var (
+		stream []byte
+		ends   = make(map[int]bool)
+	)
+	for i, record := range [][]byte{innerClientHello, {20, 3, 3, 0, 1, 1}, innerRecord(53), innerRecord(700), innerRecord(16401), innerRecord(16401), innerRecord(9000), innerRecord(20)} {
+		stream = append(stream, record...)
+		ends[len(stream)] = i > 2
+	}
+	run := func(cuts []int) {
+		conn, outer, direct := uploadConn()
+		start := 0
+		for _, end := range append(cuts, len(stream)) {
+			if end <= start {
+				continue
+			}
+			if n, err := conn.Write(stream[start:end]); n != end-start || err != nil {
+				t.Fatal(cuts, n, err)
+			}
+			start = end
+		}
+		padded, command := readBlocks(t, outer.writes)
+		if command != commandPaddingDirect {
+			t.Fatalf("%v: the last command is %d", cuts, command)
+		}
+		if !ends[len(padded)] {
+			t.Fatalf("%v: the padding ended at %d, inside a record", cuts, len(padded))
+		}
+		if !bytes.Equal(append(padded, bytes.Join(direct.writes, nil)...), stream) {
+			t.Fatalf("%v: other bytes", cuts)
+		}
+	}
+	run(nil)
+	for cut := 1; cut < 900; cut++ { // at every byte of the first records
+		run([]int{len(innerClientHello), cut})
+	}
+	for range 300 {
+		cuts := make([]int, 12)
+		for i := range cuts {
+			cuts[i] = mathRand.Intn(len(stream))
+		}
+		sort.Ints(cuts)
+		run(cuts)
+	}
+}
+
+// Where the records cannot be followed the padding ends as before: with a write that begins with
+// an application data record, and for good at TLS 1.2.
+func TestVisionPaddingEndsWithoutRecords(t *testing.T) {
+	conn, outer, direct := uploadConn()
+	data := innerRecord(1000)
+	for _, p := range [][]byte{[]byte("GET / HTTP/1.1\r\n\r\n"), data[:600], data[600:]} {
+		if _, err := conn.Write(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	padded, command := readBlocks(t, outer.writes)
+	if command != commandPaddingDirect || !bytes.HasSuffix(padded, data[:600]) || !bytes.Equal(bytes.Join(direct.writes, nil), data[600:]) {
+		t.Fatalf("command %d behind %d bytes, then %d bytes raw", command, len(padded), len(bytes.Join(direct.writes, nil)))
+	}
+
+	conn, outer, direct = uploadConn()
+	conn.enableXTLS = false
+	for _, p := range [][]byte{innerClientHello, data, data} {
+		if _, err := conn.Write(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, command = readBlocks(t, outer.writes[:2])
+	if command != commandPaddingEnd || !bytes.Equal(outer.writes[2], data) || len(direct.writes) > 0 {
+		t.Fatalf("TLS 1.2 inside: command %d, %d writes, %d of them direct", command, len(outer.writes), len(direct.writes))
 	}
 }

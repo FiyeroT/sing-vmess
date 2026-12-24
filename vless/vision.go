@@ -143,6 +143,7 @@ func (c *VisionConn) readRemaining(p []byte) (n int) {
 		newN, _ := c.remainingBuffers[0].Read(p[n:])
 		if c.remainingBuffers[0].IsEmpty() {
 			c.remainingBuffers[0].Release()
+			c.remainingBuffers[0] = nil // the array behind the slice lives as long as the connection
 			c.remainingBuffers = c.remainingBuffers[1:]
 		}
 		n += newN
@@ -184,6 +185,11 @@ func (c *VisionConn) readPadding(data []byte) error {
 				return err
 			}
 			buffers = append(buffers, buf.As(rawInputBuffer))
+
+			// Nothing reads the TLS connection again, its buffers are free.
+			*c.input = bytes.Reader{}
+			*c.rawInput = bytes.Buffer{}
+			c.reader = nil
 
 			c.logger.Trace("XtlsRead readV")
 		default:

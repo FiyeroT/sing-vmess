@@ -81,13 +81,14 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 	if !loaded {
 		return nil, E.New("vision: not a valid supported TLS connection: ", reflect.TypeOf(tlsConn))
 	}
-	input, _ := reflectType.FieldByName("input")
+	inputField, _ := reflectType.FieldByName("input")
 	rawInput, _ := reflectType.FieldByName("rawInput")
+	input := (*bytes.Reader)(unsafe.Pointer(reflectPointer + inputField.Offset))
 	return &VisionConn{
 		Conn:     conn,
-		reader:   bufio.NewChunkReader(conn, xrayChunkSize),
+		reader:   bufio.NewChunkReader(&recordReader{conn, input}, xrayChunkSize),
 		writer:   bufio.NewVectorisedWriter(conn),
-		input:    (*bytes.Reader)(unsafe.Pointer(reflectPointer + input.Offset)),
+		input:    input,
 		rawInput: (*bytes.Buffer)(unsafe.Pointer(reflectPointer + rawInput.Offset)),
 		netConn:  netConn,
 		logger:   logger,
@@ -126,7 +127,7 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 		var bufferBytes []byte
 		var chunkBuffer *buf.Buffer
 		if len(p) > xrayChunkSize {
-			n, err = c.Conn.Read(p)
+			n, err = (&recordReader{c.Conn, c.input}).Read(p)
 			if err != nil {
 				return
 			}
@@ -426,4 +427,27 @@ func (c *VisionConn) UpstreamReader() any {
 
 func (c *VisionConn) Upstream() any {
 	return c.Conn
+}
+
+// recordReader reads a TLS record without the look at the byte behind it. crypto/tls takes the
+// value 0x15 there for an alert and reads that as a record too. Behind the last padded record
+// the byte belongs to the inner connection, and when the server has cut an inner record in two
+// it can have any value: one such connection of 256 broke. The look comes when a Read empties
+// the record, so the first byte is read alone and the rest taken from the buffer of the TLS
+// connection.
+type recordReader struct {
+	conn  net.Conn
+	input *bytes.Reader
+}
+
+func (r *recordReader) Read(p []byte) (n int, err error) {
+	if len(p) < 2 {
+		return r.conn.Read(p)
+	}
+	n, err = r.conn.Read(p[:1])
+	if err != nil {
+		return
+	}
+	m, _ := r.input.Read(p[1:])
+	return n + m, nil
 }

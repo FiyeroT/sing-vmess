@@ -141,3 +141,76 @@ func TestVisionReadBehindLastPaddedRecord(t *testing.T) {
 		serverConn.Close()
 	}
 }
+
+// writeRecorder keeps every write; it stands for the TLS connection and for the one under it.
+type writeRecorder struct {
+	net.Conn
+	writes [][]byte
+}
+
+func (r *writeRecorder) Write(p []byte) (int, error) {
+	r.writes = append(r.writes, bytes.Clone(p))
+	return len(p), nil
+}
+
+// uploadConn is a Vision connection that has seen the ClientHello and the ServerHello of an inner
+// TLS 1.3 connection.
+func uploadConn() (conn *VisionConn, outer *writeRecorder, direct *writeRecorder) {
+	outer, direct = &writeRecorder{}, &writeRecorder{}
+	return &VisionConn{
+		Conn:           outer,
+		netConn:        direct,
+		logger:         logger.NOP(),
+		isPadding:      true,
+		isTLS:          true,
+		isTLS12orAbove: true,
+		enableXTLS:     true,
+	}, outer, direct
+}
+
+// readBlocks takes the padding off, requires every write to be one whole block, and returns what
+// was in them and the last command.
+func readBlocks(t *testing.T, writes [][]byte) (content []byte, command byte) {
+	for i, p := range writes {
+		if command != commandPaddingContinue {
+			t.Fatalf("a padded write behind the command %d", command)
+		}
+		if len(p) < 5 {
+			t.Fatalf("write %d has %d bytes", i, len(p))
+		}
+		contentLen, paddingLen := int(p[1])<<8|int(p[2]), int(p[3])<<8|int(p[4])
+		if len(p) != 5+contentLen+paddingLen {
+			t.Fatalf("write %d has %d bytes, its block %d", i, len(p), 5+contentLen+paddingLen)
+		}
+		command = p[0]
+		content = append(content, p[5:5+contentLen]...)
+	}
+	return
+}
+
+func innerRecord(content int) []byte {
+	record := make([]byte, 5+content)
+	rand.Read(record)
+	copy(record, []byte{23, 3, 3, byte(content >> 8), byte(content)})
+	return record
+}
+
+// The first data of the user comes in one piece with the end of his TLS handshake and is long
+// enough for several blocks.
+func TestVisionPaddedBlocksWrittenAlone(t *testing.T) {
+	conn, outer, direct := uploadConn()
+	data := append(append(innerRecord(53), innerRecord(4000)...), innerRecord(16384)...)
+	if n, err := conn.Write(data); n != len(data) || err != nil {
+		t.Fatal(n, err)
+	}
+	padded, command := readBlocks(t, outer.writes)
+	if len(outer.writes) < 2 {
+		t.Fatal("the data made one block only")
+	}
+	if command != commandPaddingDirect {
+		t.Fatalf("the last command is %d", command)
+	}
+	if !bytes.Equal(append(padded, bytes.Join(direct.writes, nil)...), data) {
+		t.Fatal("other bytes")
+	}
+}

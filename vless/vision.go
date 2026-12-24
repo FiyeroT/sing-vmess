@@ -38,7 +38,6 @@ const xrayChunkSize = 8192
 type VisionConn struct {
 	net.Conn
 	reader      *bufio.ChunkReader
-	writer      N.VectorisedWriter
 	writeAccess sync.Mutex
 	input       *bytes.Reader
 	rawInput    *bytes.Buffer
@@ -87,7 +86,6 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 	return &VisionConn{
 		Conn:     conn,
 		reader:   bufio.NewChunkReader(&recordReader{conn, input}, xrayChunkSize),
-		writer:   bufio.NewVectorisedWriter(conn),
 		input:    input,
 		rawInput: (*bytes.Buffer)(unsafe.Pointer(reflectPointer + rawInput.Offset)),
 		netConn:  netConn,
@@ -203,45 +201,9 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 		c.filterTLS([][]byte{p})
 	}
 	if c.isPadding {
-		inputLen := len(p)
-		buffers := reshapeBuffer(p)
-		var specIndex int
-		for i, buffer := range buffers {
-			if c.isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
-				var command byte = commandPaddingEnd
-				if c.enableXTLS {
-					c.directWrite.Store(true)
-					specIndex = i
-					command = commandPaddingDirect
-				}
-				c.isPadding = false
-				buffers[i] = c.padding(buffer, command)
-				break
-			} else if !c.isTLS12orAbove && c.numberOfPacketToFilter <= 1 {
-				c.isPadding = false
-				buffers[i] = c.padding(buffer, commandPaddingEnd)
-				break
-			}
-			buffers[i] = c.padding(buffer, commandPaddingContinue)
-		}
-		if c.directWrite.Load() {
-			encryptedBuffer := buffers[:specIndex+1]
-			err = c.writer.WriteVectorised(encryptedBuffer)
-			if err != nil {
-				return
-			}
-			buffers = buffers[specIndex+1:]
-			c.writer = bufio.NewVectorisedWriter(c.netConn)
-			if len(buffers) > 0 {
-				c.logger.Trace("XtlsWrite writeV ", specIndex, " ", buf.LenMulti(encryptedBuffer), " ", len(buffers))
-				time.Sleep(5 * time.Millisecond) // wtf
-			}
-		}
-		if len(buffers) > 0 {
-			err = c.writer.WriteVectorised(buffers)
-		}
+		err = c.writePadding(p)
 		if err == nil {
-			n = inputLen
+			n = len(p)
 		}
 		return
 	}
@@ -250,6 +212,66 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 	} else {
 		return c.Conn.Write(p)
 	}
+}
+
+func (c *VisionConn) writePadding(p []byte) error {
+	var (
+		command byte
+		end     int // of the padded blocks
+	)
+	blocks := reshapeBuffer(p)
+	for i, block := range blocks {
+		end += block.Len()
+		if c.isTLS && block.Len() > 6 && bytes.Equal(tlsApplicationDataStart, block.To(3)) {
+			command = commandPaddingEnd
+			if c.enableXTLS {
+				command = commandPaddingDirect
+			}
+		} else if !c.isTLS12orAbove && c.numberOfPacketToFilter <= 1 {
+			command = commandPaddingEnd
+		}
+		if command != commandPaddingContinue {
+			blocks = blocks[:i+1]
+			break
+		}
+	}
+	return c.writeBlocks(blocks, command, p[end:])
+}
+
+// writeBlocks writes the blocks padded, the last one with command, and then rest as command says.
+// Each block is a write of its own, so that it begins an outer record: Xray takes the command of
+// a block for carried out when the block's header is cut behind the first byte, which happened
+// when an outer record that held two blocks ended there.
+func (c *VisionConn) writeBlocks(blocks []*buf.Buffer, command byte, rest []byte) error {
+	conn := c.Conn
+	if command != commandPaddingContinue {
+		c.isPadding = false
+	}
+	if command == commandPaddingDirect {
+		c.directWrite.Store(true)
+		conn = c.netConn
+	}
+	for i, block := range blocks {
+		blockCommand := commandPaddingContinue
+		if i == len(blocks)-1 {
+			blockCommand = command
+		}
+		padded := c.padding(block, blockCommand)
+		_, err := c.Conn.Write(padded.Bytes())
+		padded.Release()
+		if err != nil {
+			return err
+		}
+	}
+	if len(rest) == 0 {
+		return nil
+	}
+	if command == commandPaddingDirect {
+		c.logger.Trace("XtlsWrite writeV ", len(rest))
+		time.Sleep(5 * time.Millisecond) // wtf
+	}
+	_, err := conn.Write(rest)
+	return err
 }
 
 func (c *VisionConn) filterTLS(buffers [][]byte) {

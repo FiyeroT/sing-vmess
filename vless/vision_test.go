@@ -338,6 +338,9 @@ func TestVisionReadWaiterHold(t *testing.T) {
 	}
 	body := make([]byte, 100000)
 	rand.Read(body)
+	// The raw data of the server begins here. heldTLSConn reads with the Read of crypto/tls, which
+	// looks for an alert (21) behind the record it returns; the read waiter of the engine does not.
+	body[5000] = 23
 	for _, test := range []struct {
 		name  string
 		first []byte
@@ -377,7 +380,11 @@ func TestVisionReadWaiterHold(t *testing.T) {
 				if err != nil {
 					t.Error(err)
 				}
-				rest.Close()
+				// not Close: with bytes of the client still unread that is a reset, not an end
+				if rest != serverConn {
+					server.CloseWrite()
+				}
+				serverConn.(*net.TCPConn).CloseWrite()
 			}()
 			clientConn.SetDeadline(time.Now().Add(10 * time.Second))
 			if _, err = vision.Write(innerClientHello); err != nil {
